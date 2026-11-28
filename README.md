@@ -3,9 +3,14 @@
 A real scanner for the Egyptian Exchange (EGX), built around one
 price-action model: **breakout → retest → entry candle**.
 
-It scans the full EGX30, EGX70 and EGX33 (Shariah) universes (~113 stocks)
-and classifies every stock by where it stands in the model — instead of
-chasing breakouts, it waits for the pullback and the confirmation candle.
+It scans **all stocks listed on the EGX** (universe pulled live from
+TradingView, ~300 symbols; EGX30 / EGX70 / EGX33 membership is kept as a
+tag) and classifies every stock by where it stands in the model — instead
+of chasing breakouts, it waits for the pullback and the confirmation
+candle. Every call comes with the numbers behind it: why a breakout is
+holding or failed (dates, closes, % distances, volumes) and exactly what
+signal is still being waited for (trigger price, volume needed,
+invalidation level).
 
 ## The model
 
@@ -43,13 +48,16 @@ shown on tradingview.com. No Yahoo data is used anywhere in this project.
 
 ```bash
 pip install -r requirements.txt
-python scanner.py              # full universe
-python scanner.py EFID LCSW    # specific tickers only
-python scanner.py --json-only  # skip the markdown report
+python scanner.py                 # ALL EGX stocks
+python scanner.py EFID LCSW       # specific tickers only
+python scanner.py --indices-only  # only EGX30/EGX70/EGX33 members
+python scanner.py --no-excel      # skip the Excel workbook
 ```
 
 Outputs, written next to `scanner.py`:
 
+- `scan_report.xlsx` — organised workbook: a summary sheet plus one sheet
+  per stage, with numeric reasons and "waiting for" columns (Arabic)
 - `scan_report.md` — human-readable report (Arabic names included)
 - `scan_results.json` — full machine-readable result
 

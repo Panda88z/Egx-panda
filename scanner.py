@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Egx-panda — EGX breakout -> retest -> entry-candle scanner.
 
-Scans the EGX30, EGX70 and EGX33 (Shariah) universes for one specific
+Scans ALL stocks listed on the Egyptian Exchange (universe pulled live
+from TradingView, ~300 symbols; EGX30 / EGX70 / EGX33 membership is kept
+as a tag on the stocks that belong to an index) for one specific
 price-action model:
 
     1. BREAKOUT      a daily close above the prior 20-session high,
@@ -13,31 +15,37 @@ price-action model:
                      closing in the top 30% of its range and above the
                      prior session's high — or a hammer at the level
 
-Every stock is classified into one stage:
+Every stock is classified into one stage, with the NUMBERS behind the
+call: why a breakout is holding or failed (dates, closes, % distances,
+volumes), and exactly what signal is still being waited for (the trigger
+price, the volume needed, the invalidation level).
 
-    FULL_PATTERN            breakout + retest + entry candle  (model complete)
-    IN_RETEST               breakout + retest, waiting for an entry candle
-    BROKE_OUT               broke out on the latest session, no retest yet
-    WAITING_RETEST          broke out earlier, pullback has not touched yet
-    NEAR_BREAKOUT           within 3% of the 20-day high and above MA50
-    FAILED                  a close >2% below the breakout level killed it
-    NO_BREAKOUT             nothing in the model right now
+    FULL_PATTERN    breakout + retest + entry candle  (model complete)
+    IN_RETEST       breakout + retest, waiting for an entry candle
+    BROKE_OUT       broke out on the latest session, no retest yet
+    WAITING_RETEST  broke out earlier, pullback has not touched yet
+    NEAR_BREAKOUT   within 3% of the 20-day high and above MA50
+    FAILED          a close >2% below the breakout level killed it
+    NO_BREAKOUT     nothing in the model right now
 
-Data source: TradingView's chart feed (data.tradingview.com) — the same
-bars shown on tradingview.com. No Yahoo data is used anywhere.
+Data source: TradingView (screener + chart feed, data.tradingview.com).
+No Yahoo data is used anywhere.
 
 This is a pattern filter for further human review. It is NOT investment
 advice and it does not place trades.
 
 Usage:
     pip install -r requirements.txt
-    python scanner.py                 # full universe, writes report + JSON
-    python scanner.py EFID LCSW       # only these tickers
-    python scanner.py --json-only     # skip the markdown report
+    python scanner.py                    # ALL EGX stocks + Excel + report
+    python scanner.py EFID LCSW          # only these tickers
+    python scanner.py --indices-only     # only EGX30/EGX70/EGX33 members
+    python scanner.py --no-excel         # skip the Excel workbook
 
 Outputs (next to this file):
     scan_results.json   full machine-readable result
-    scan_report.md      human-readable summary (Arabic names included)
+    scan_report.md      human-readable summary
+    scan_report.xlsx    organised workbook: summary + one sheet per stage,
+                        with reasons and "waiting for" columns
 """
 
 import datetime
@@ -48,6 +56,7 @@ import re
 import string
 import sys
 import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 import websocket  # websocket-client
@@ -55,7 +64,8 @@ import websocket  # websocket-client
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # --------------------------------------------------------------------------
-# Universe: EGX30 + EGX70 + EGX33 (Shariah) constituents.
+# Index membership (tags). The full tradable universe is fetched live from
+# TradingView below; these lists only mark which index a stock belongs to.
 # --------------------------------------------------------------------------
 EGX30 = ["CCAP", "COMI", "TMGH", "ETEL", "HRHO", "ORAS", "BTFH", "AMOC", "GBCO",
          "ORHD", "EAST", "VLMRA", "SKPC", "FWRY", "ABUK", "EMFD", "PHDC", "EFIH",
@@ -95,10 +105,11 @@ NAMES_AR = {
     "RAYA": "راية", "ALCN": "الإسكندرية للحاويات", "MOIL": "ماريديف",
     "LCSW": "ليسيكو", "ICFC": "الدولية للأسمدة", "MENA": "مينا للاستثمار",
     "UBEE": "المصرف المتحد", "KABO": "كابو", "ELEC": "الكابلات الكهربائية",
+    "CRST": "كرستمارك", "TALM": "تعليم", "CIRA": "سيرا للتعليم",
 }
 
 
-def universe():
+def index_map():
     u = {}
     for t in EGX30:
         u.setdefault(t, set()).add("EGX30")
@@ -107,6 +118,31 @@ def universe():
     for t in EGX33_SHARIAH:
         u.setdefault(t, set()).add("EGX33")
     return u
+
+
+def fetch_all_egx():
+    """All EGX-listed common stocks from TradingView's screener.
+    Returns {ticker: english_description}. Raises on failure."""
+    body = {"markets": ["egypt"],
+            "symbols": {"query": {"types": []}, "tickers": []},
+            "options": {"lang": "en"},
+            "columns": ["name", "description", "type", "subtype"],
+            "range": [0, 1000],
+            "filter": [{"left": "exchange", "operation": "equal", "right": "EGX"},
+                       {"left": "type", "operation": "equal", "right": "stock"}]}
+    req = urllib.request.Request(
+        "https://scanner.tradingview.com/global/scan?label-product=symbols",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0",
+                 "Origin": "https://www.tradingview.com"})
+    d = json.load(urllib.request.urlopen(req, timeout=30))
+    out = {}
+    for x in d.get("data", []):
+        name, desc = x["d"][0], x["d"][1]
+        out[name] = desc or name
+    if len(out) < 150:
+        raise RuntimeError(f"suspiciously small EGX universe: {len(out)}")
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -189,16 +225,30 @@ def rsi(closes, n=14):
     return 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
 
 
+def fmt_vol(v):
+    if v >= 1e6:
+        return f"{v / 1e6:.2f}م سهم"
+    if v >= 1e3:
+        return f"{v / 1e3:.0f} ألف سهم"
+    return f"{v:.0f} سهم"
+
+
 # --------------------------------------------------------------------------
-# The model: breakout -> retest -> entry candle
+# The model: breakout -> retest -> entry candle, with reasons in numbers
 # --------------------------------------------------------------------------
 STAGE_ORDER = {
     "FULL_PATTERN": 0, "IN_RETEST": 1, "BROKE_OUT": 2, "WAITING_RETEST": 3,
     "NEAR_BREAKOUT": 4, "FAILED": 5, "NO_BREAKOUT": 6,
 }
+STAGE_AR = {
+    "FULL_PATTERN": "نموذج مكتمل", "IN_RETEST": "في الريتست — منتظر شمعة دخول",
+    "BROKE_OUT": "اخترق آخر جلسة", "WAITING_RETEST": "منتظر الريتست",
+    "NEAR_BREAKOUT": "قريب من الاختراق", "FAILED": "اختراق فاشل",
+    "NO_BREAKOUT": "لا يوجد اختراق حديث",
+}
 
 
-def analyze(sym, idxs, bars):
+def analyze(sym, idxs, name_en, bars):
     rows = [{"date": datetime.datetime.utcfromtimestamp(v[0]).date().isoformat(),
              "open": v[1], "high": v[2], "low": v[3], "close": v[4], "vol": v[5]}
             for v in bars]
@@ -210,18 +260,19 @@ def analyze(sym, idxs, bars):
     vols = [r["vol"] for r in rows]
     last = len(rows) - 1
     r = rsi(closes)
+    avgv20 = sum(vols[last - 19:last + 1]) / 20
     out = {
-        "ticker": sym,
-        "name_ar": NAMES_AR.get(sym, ""),
-        "indices": sorted(idxs),
-        "last_date": rows[last]["date"],
+        "ticker": sym, "name_ar": NAMES_AR.get(sym, ""), "name_en": name_en or sym,
+        "indices": sorted(idxs), "last_date": rows[last]["date"],
         "close": round(closes[last], 2),
         "ma20": round(sma(closes, 20, last + 1), 2),
         "ma50": round(sma(closes, 50, last + 1), 2),
         "rsi": round(r, 1) if r else None,
         "avg_traded_value_m_egp": round(
             sum(closes[i] * vols[i] for i in range(last - 19, last + 1)) / 20 / 1e6, 1),
+        "reasons": [], "waiting_for": "",
     }
+    level_fail = None  # filled once a breakout is found: level * 0.98
 
     # 1) most recent breakout in the last 20 sessions
     breakout = None
@@ -236,21 +287,65 @@ def analyze(sym, idxs, bars):
     out["stage"] = "NO_BREAKOUT"
     if not breakout:
         res = max(highs[last - 20:last])
-        out["dist_to_20d_high_pct"] = round((closes[last] / res - 1) * 100, 1)
+        dist = round((closes[last] / res - 1) * 100, 1)
+        out["dist_to_20d_high_pct"] = dist
+        need_vol = 1.4 * (sum(vols[last - 20:last]) / 20)
+        out["resistance_20d"] = round(res, 2)
+        out["vol_needed_for_breakout"] = int(need_vol)
         if closes[last] >= 0.97 * res and closes[last] > out["ma50"]:
             out["stage"] = "NEAR_BREAKOUT"
+            out["reasons"] = [
+                f"السعر على بعد {abs(dist)}٪ فقط تحت قمة 20 يوم {res:.2f} وفوق متوسط 50 يوم {out['ma50']}",
+                f"حجم آخر جلسة {fmt_vol(vols[last])} مقابل المطلوب للاختراق {fmt_vol(need_vol)}",
+            ]
+            out["waiting_for"] = (
+                f"إغلاق يومي فوق {res:.2f} بحجم ≥ {fmt_vol(need_vol)} "
+                f"(1.4× متوسط 20 يوم). الاختراق يتلغي كفكرة لو قفل تحت متوسط 50 يوم {out['ma50']}")
+        else:
+            out["waiting_for"] = (
+                f"لا نموذج حاليًا — أول خطوة: إغلاق فوق قمة 20 يوم {res:.2f} "
+                f"بحجم ≥ {fmt_vol(need_vol)}")
         return out
 
     out["breakout"] = breakout
     b, level = breakout["idx"], breakout["level"]
+    level_fail = round(level * 0.98, 2)
     out["sessions_since_breakout"] = last - b
+    dist_now = round((closes[last] / level - 1) * 100, 1)
+    hold_min_close = min(closes[b + 1:last + 1]) if last > b else closes[last]
+    hold_pct = round((hold_min_close / level - 1) * 100, 1)
+
     if last == b:
         out["stage"] = "BROKE_OUT"
+        out["reasons"] = [
+            f"اخترق اليوم: إغلاق {closes[last]:.2f} فوق قمة 20 يوم {level:.2f} بحجم {breakout['vol_ratio']}× متوسط 20 يوم ({fmt_vol(vols[last])})",
+            f"RSI عند {out['rsi']}" + (" — منطقة تشبع شرائي، الحذر واجب" if out["rsi"] and out["rsi"] >= 70 else ""),
+        ]
+        out["waiting_for"] = (
+            f"ريتست: رجوع السعر ولمس نطاق {level * 0.97:.2f} – {level * 1.03:.2f} بحجم أهدى من حجم الاختراق، "
+            f"من غير إغلاق تحت {level_fail:.2f}. لا دخول قبل الريتست وشمعة الدخول")
         return out
 
-    # failure: any close more than 2% under the breakout level
-    if any(closes[i] < level * 0.98 for i in range(b + 1, last + 1)):
+    # failure: first close more than 2% under the breakout level
+    fail_idx = None
+    for i in range(b + 1, last + 1):
+        if closes[i] < level * 0.98:
+            fail_idx = i
+            break
+    if fail_idx is not None:
         out["stage"] = "FAILED"
+        out["fail_date"] = rows[fail_idx]["date"]
+        out["fail_close"] = round(closes[fail_idx], 2)
+        out["fail_pct_below_level"] = round((closes[fail_idx] / level - 1) * 100, 1)
+        res_now = max(highs[last - 20:last])
+        out["reasons"] = [
+            f"الاختراق كان {breakout['date']} عند {level:.2f} بحجم {breakout['vol_ratio']}× — الحجم وحده لم يكفِ",
+            f"أول كسر: إغلاق {rows[fail_idx]['date']} عند {closes[fail_idx]:.2f}، تحت المستوى بـ {abs(out['fail_pct_below_level'])}٪ (حد الفشل {level_fail:.2f})",
+            f"الإغلاق الحالي {closes[last]:.2f} على بعد {dist_now}٪ من مستوى الاختراق، وRSI الآن {out['rsi']}",
+        ]
+        out["waiting_for"] = (
+            f"بره النموذج — لا عودة إلا باختراق جديد: إغلاق فوق قمة 20 يوم الحالية {res_now:.2f} "
+            f"بحجم ≥ 1.4× متوسط 20 يوم، وبعدها ريتست جديد. مجرد الرجوع فوق {level:.2f} لا يكفي")
         return out
 
     # 2) retest: a post-breakout low touching the level band
@@ -260,13 +355,21 @@ def analyze(sym, idxs, bars):
             retest_idx = i  # keep the latest touch
     if retest_idx is None:
         out["stage"] = "WAITING_RETEST"
+        out["reasons"] = [
+            f"الاختراق {breakout['date']} عند {level:.2f} بحجم {breakout['vol_ratio']}× ولسه صامد: أقل إغلاق بعده {hold_min_close:.2f} ({hold_pct:+}٪ من المستوى)",
+            f"السعر الحالي {closes[last]:.2f} لسه فوق المستوى بـ {dist_now}٪ — الرجوع لم يلمس نطاق الريتست بعد",
+        ]
+        out["waiting_for"] = (
+            f"لمس نطاق الريتست {level * 0.97:.2f} – {level * 1.03:.2f} في جلسة قادمة بحجم أهدى، "
+            f"ثم شمعة دخول. الإبطال: إغلاق تحت {level_fail:.2f}")
         return out
+
     out["retest_date"] = rows[retest_idx]["date"]
     out["retest_low"] = round(lows[retest_idx], 2)
     rv = vols[b + 1:retest_idx + 1]
-    out["retest_vol_vs_breakout"] = round((sum(rv) / len(rv)) / vols[b], 2) if vols[b] else None
+    vol_contract = round((sum(rv) / len(rv)) / vols[b], 2) if vols[b] else None
+    out["retest_vol_vs_breakout"] = vol_contract
 
-    # risk reference: 1% under the lowest low since the retest
     stop = round(min(lows[retest_idx:last + 1]) * 0.99, 2)
     out["stop_below_retest_low"] = stop
     risk = closes[last] - stop
@@ -287,32 +390,51 @@ def analyze(sym, idxs, bars):
         above_prev = bar["close"] > highs[last - 1]
         hammer = (min(bar["open"], bar["close"]) - bar["low"]) >= 2 * abs(body) and high_close
         if bullish and strong and high_close and above_prev:
-            entry, etype = True, "strong bullish candle closing above prior high"
+            entry, etype = True, "شمعة صاعدة قوية قافلة فوق قمة الجلسة اللي قبلها"
         elif hammer:
-            entry, etype = True, "hammer at support"
+            entry, etype = True, "شمعة مطرقة عند الدعم"
     out["entry_candle"] = entry
     out["entry_type"] = etype
-    out["stage"] = "FULL_PATTERN" if entry else "IN_RETEST"
+    out["last_high"] = round(highs[last], 2)
+    out["prev_high"] = round(highs[last - 1], 2)
+    entry_vol_ratio = round(vols[last] / avgv20, 2) if avgv20 else None
+    out["entry_vol_ratio"] = entry_vol_ratio
+
+    base_reasons = [
+        f"اختراق {breakout['date']} عند {level:.2f} بحجم {breakout['vol_ratio']}× متوسط 20 يوم",
+        f"الريتست لمس {lows[retest_idx]:.2f} يوم {rows[retest_idx]['date']} وصمد: لا إغلاق تحت {level_fail:.2f}، وأقل إغلاق بعد الاختراق {hold_min_close:.2f} ({hold_pct:+}٪)",
+        (f"حجم الريتست أهدى: متوسطه {vol_contract}× حجم الاختراق — انكماش صحي" if vol_contract and vol_contract < 1
+         else f"حجم الريتست {vol_contract}× حجم الاختراق — مش أهدى، نقطة حذر"),
+    ]
+    if entry:
+        out["stage"] = "FULL_PATTERN"
+        out["reasons"] = base_reasons + [
+            f"شمعة الدخول: {etype} — إغلاق {closes[last]:.2f} فوق قمة امبارح {highs[last - 1]:.2f}، بحجم {entry_vol_ratio}× المتوسط"
+            + (" (الحجم أقل من المتوسط — تأكيد ناقص)" if entry_vol_ratio and entry_vol_ratio < 1 else ""),
+            f"RSI عند {out['rsi']}" + (" — تشبع شرائي، الحجم أهم من السعر هنا" if out["rsi"] and out["rsi"] >= 70 else " — منطقة زخم سليمة"),
+        ]
+        out["waiting_for"] = (
+            f"متابعة التنفيذ: الثبات فوق {stop:.2f} (الوقف المرجعي)، والهدف الأول 1R عند {out.get('target_1r')} "
+            f"ثم 2R عند {out.get('target_2r')}. الإبطال: إغلاق يومي تحت {stop:.2f}")
+    else:
+        out["stage"] = "IN_RETEST"
+        out["reasons"] = base_reasons + [
+            f"شمعة آخر جلسة ({rows[last]['date']}) مش شمعة دخول: إغلاق {closes[last]:.2f}، والمطلوب تجاوز قمة {highs[last - 1]:.2f}",
+        ]
+        out["waiting_for"] = (
+            f"شمعة دخول: شمعة صاعدة جسمها ≥ 50٪ من مداها، قافلة في أعلى 30٪ من المدى وفوق {highs[last - 1]:.2f} "
+            f"(قمة الجلسة السابقة)، أو مطرقة عند المستوى. الإبطال: إغلاق تحت {level_fail:.2f}، والوقف المرجعي بعد الدخول {stop:.2f}")
     return out
 
 
 # --------------------------------------------------------------------------
-# Report
+# Reports
 # --------------------------------------------------------------------------
-STAGE_TITLES = {
-    "FULL_PATTERN": "✅ نموذج مكتمل — اختراق + ريتست + شمعة دخول",
-    "IN_RETEST": "⏳ في الريتست — مستني شمعة دخول",
-    "BROKE_OUT": "🚀 اخترق في آخر جلسة — لسه من غير ريتست",
-    "WAITING_RETEST": "👀 اخترق قبل كده — مستني الرجوع للريتست",
-    "NEAR_BREAKOUT": "📍 قريب من الاختراق",
-    "FAILED": "❌ اختراق فاشل — قفل تحت المستوى",
-}
-
-
-def build_report(results, errors, asof):
-    lines = [f"# مسح Egx-panda — نموذج الاختراق والريتست وشمعة الدخول",
+def build_report_md(results, errors, asof, universe_size):
+    lines = ["# مسح Egx-panda — نموذج الاختراق والريتست وشمعة الدخول",
              f"آخر جلسة في البيانات: {asof} · المصدر: TradingView · "
-             f"اتمسح {len(results)} سهم، أخطاء {len(errors)}",
+             f"الكون: {universe_size} سهم (كل أسهم البورصة المصرية) · "
+             f"اتمسح {len(results)}، أخطاء {len(errors)}",
              "",
              "ملاحظات نموذج فني للمراجعة الشخصية — ليست توصيات شراء أو بيع.",
              ""]
@@ -321,24 +443,14 @@ def build_report(results, errors, asof):
         group = [r for r in results if r["stage"] == stage]
         if not group:
             continue
-        lines.append(f"## {STAGE_TITLES[stage]} ({len(group)})")
+        lines.append(f"## {STAGE_AR[stage]} ({len(group)})")
         for r in group:
             name = f" ({r['name_ar']})" if r["name_ar"] else ""
-            s = (f"- **{r['ticker']}**{name} — إغلاق {r['close']} · RSI {r['rsi']} · "
-                 f"متوسط سيولة {r['avg_traded_value_m_egp']}م جنيه")
-            if "breakout" in r:
-                bo = r["breakout"]
-                s += f" · اختراق {bo['date']} عند {bo['level']} بحجم {bo['vol_ratio']}x"
-            if "retest_low" in r:
-                s += f" · ريتست {r['retest_date']} عند {r['retest_low']}"
-            if r.get("entry_candle"):
-                s += f" · شمعة دخول: {r['entry_type']}"
-            if "stop_below_retest_low" in r:
-                s += (f" · وقف مرجعي {r['stop_below_retest_low']} "
-                      f"(مخاطرة {r.get('risk_pct')}٪، هدف 1R ‏{r.get('target_1r')}، 2R ‏{r.get('target_2r')})")
-            if "dist_to_20d_high_pct" in r:
-                s += f" · على بعد {r['dist_to_20d_high_pct']}٪ من قمة 20 يوم"
-            lines.append(s)
+            lines.append(f"- **{r['ticker']}**{name} — إغلاق {r['close']} · RSI {r['rsi']} · سيولة {r['avg_traded_value_m_egp']}م")
+            for why in r["reasons"]:
+                lines.append(f"  - ليه: {why}")
+            if r["waiting_for"]:
+                lines.append(f"  - مستنيين: {r['waiting_for']}")
         lines.append("")
     if errors:
         lines.append("## أخطاء الجلب")
@@ -346,16 +458,139 @@ def build_report(results, errors, asof):
     return "\n".join(lines) + "\n"
 
 
+EXCEL_COLS = [
+    ("ticker", "التيكر", 10), ("name_ar", "الاسم", 18), ("indices", "المؤشر", 14),
+    ("close", "الإغلاق", 10), ("stage_ar", "المرحلة", 22),
+    ("breakout_date", "تاريخ الاختراق", 13), ("breakout_level", "مستوى الاختراق", 13),
+    ("breakout_vol_ratio", "حجم الاختراق ×", 12),
+    ("retest_date", "تاريخ الريتست", 13), ("retest_low", "قاع الريتست", 11),
+    ("retest_vol", "حجم الريتست ×حجم الاختراق", 16),
+    ("entry_type", "شمعة الدخول", 30), ("stop", "الوقف المرجعي", 12),
+    ("risk_pct", "المخاطرة ٪", 10), ("target_1r", "هدف 1R", 10), ("target_2r", "هدف 2R", 10),
+    ("rsi", "RSI", 8), ("ma20", "MA20", 10), ("ma50", "MA50", 10),
+    ("liq_m", "متوسط السيولة (م جنيه)", 16),
+    ("reasons", "الأسباب بالأرقام", 90), ("waiting_for", "مستنيين إيه بالظبط", 90),
+]
+
+
+def _excel_row(r):
+    bo = r.get("breakout", {})
+    return {
+        "ticker": r["ticker"], "name_ar": r["name_ar"] or r["name_en"],
+        "indices": "/".join(r["indices"]) or "—", "close": r["close"],
+        "stage_ar": STAGE_AR[r["stage"]],
+        "breakout_date": bo.get("date", ""), "breakout_level": bo.get("level", ""),
+        "breakout_vol_ratio": bo.get("vol_ratio", ""),
+        "retest_date": r.get("retest_date", ""), "retest_low": r.get("retest_low", ""),
+        "retest_vol": r.get("retest_vol_vs_breakout", ""),
+        "entry_type": r.get("entry_type", "") if r.get("entry_candle") else "",
+        "stop": r.get("stop_below_retest_low", ""), "risk_pct": r.get("risk_pct", ""),
+        "target_1r": r.get("target_1r", ""), "target_2r": r.get("target_2r", ""),
+        "rsi": r["rsi"], "ma20": r["ma20"], "ma50": r["ma50"],
+        "liq_m": r["avg_traded_value_m_egp"],
+        "reasons": "\n".join("• " + x for x in r["reasons"]),
+        "waiting_for": r["waiting_for"],
+    }
+
+
+def build_excel(results, errors, asof, universe_size, path):
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    wb = Workbook()
+    hdr_fill = PatternFill("solid", fgColor="1F4E79")
+    hdr_font = Font(bold=True, color="FFFFFF")
+    title_font = Font(bold=True, size=14)
+    wrap = Alignment(wrap_text=True, vertical="top")
+    stage_fill = {
+        "نموذج مكتمل": PatternFill("solid", fgColor="C6EFCE"),
+        "اختراق فاشل": PatternFill("solid", fgColor="FFC7CE"),
+        "في الريتست — منتظر شمعة دخول": PatternFill("solid", fgColor="FFEB9C"),
+    }
+
+    def add_sheet(ws, group):
+        for ci, (_, title, width) in enumerate(EXCEL_COLS, 1):
+            c = ws.cell(row=1, column=ci, value=title)
+            c.fill, c.font = hdr_fill, hdr_font
+            ws.column_dimensions[get_column_letter(ci)].width = width
+        for ri, r in enumerate(group, 2):
+            row = _excel_row(r)
+            for ci, (key, _, _) in enumerate(EXCEL_COLS, 1):
+                cell = ws.cell(row=ri, column=ci, value=row[key])
+                cell.alignment = wrap
+                if key == "stage_ar" and row[key] in stage_fill:
+                    cell.fill = stage_fill[row[key]]
+            ws.row_dimensions[ri].height = 60
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = f"A1:{get_column_letter(len(EXCEL_COLS))}{max(1, len(group) + 1)}"
+        ws.sheet_view.rightToLeft = True
+
+    ws = wb.active
+    ws.title = "ملخص"
+    ws.sheet_view.rightToLeft = True
+    ws["A1"] = "مسح Egx-panda — الاختراق ← الريتست ← شمعة الدخول"
+    ws["A1"].font = title_font
+    ws["A2"] = f"آخر جلسة: {asof} · المصدر: TradingView · الكون: {universe_size} سهم (كل البورصة) · اتمسح بنجاح: {len(results)} · أخطاء: {len(errors)}"
+    ws["A4"] = "المرحلة"
+    ws["B4"] = "العدد"
+    for c in ("A4", "B4"):
+        ws[c].fill, ws[c].font = hdr_fill, hdr_font
+    counts = {}
+    for r in results:
+        counts[r["stage"]] = counts.get(r["stage"], 0) + 1
+    ri = 5
+    for stage in STAGE_ORDER:
+        if counts.get(stage):
+            ws.cell(row=ri, column=1, value=STAGE_AR[stage])
+            ws.cell(row=ri, column=2, value=counts[stage])
+            ri += 1
+    ws.cell(row=ri + 1, column=1,
+            value="ملاحظات نموذج فني للمراجعة الشخصية — ليست توصيات شراء أو بيع. التفاصيل والأسباب بالأرقام في أوراق المراحل.")
+    ws.column_dimensions["A"].width = 45
+    ws.column_dimensions["B"].width = 10
+
+    sheets = [("الكل", results),
+              ("نموذج مكتمل", [r for r in results if r["stage"] == "FULL_PATTERN"]),
+              ("في الريتست", [r for r in results if r["stage"] == "IN_RETEST"]),
+              ("اخترق ومنتظر ريتست", [r for r in results if r["stage"] in ("BROKE_OUT", "WAITING_RETEST")]),
+              ("قريب من اختراق", [r for r in results if r["stage"] == "NEAR_BREAKOUT"]),
+              ("اختراقات فاشلة", [r for r in results if r["stage"] == "FAILED"])]
+    for title, group in sheets:
+        add_sheet(wb.create_sheet(title), group)
+    wb.save(path)
+
+
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    json_only = "--json-only" in sys.argv
-    uni = universe()
-    tickers = [t.upper() for t in args] or sorted(uni)
+    flags = {a for a in sys.argv[1:] if a.startswith("--")}
+    args = [a.upper() for a in sys.argv[1:] if not a.startswith("--")]
+    idx = index_map()
+
+    if args:
+        tickers = args
+        names = {t: "" for t in tickers}
+        scope = {t: idx.get(t, set()) for t in tickers}
+    elif "--indices-only" in flags:
+        tickers = sorted(idx)
+        names = {t: "" for t in tickers}
+        scope = idx
+    else:
+        try:
+            names = fetch_all_egx()
+        except Exception as e:
+            print(f"WARN: could not fetch full EGX universe ({e}); "
+                  f"falling back to index members only")
+            names = {t: "" for t in idx}
+        tickers = sorted(names)
+        scope = {t: idx.get(t, set()) for t in tickers}
 
     def work(t):
         try:
             bars = fetch_history(t, n_bars=120, timeout=20)
-            a = analyze(t, uni.get(t, {"custom"}), bars)
+            a = analyze(t, scope.get(t, set()), names.get(t, ""), bars)
             return t, a, None
         except Exception as e:
             return t, None, str(e)
@@ -373,14 +608,22 @@ def main():
 
     asof = max((r["last_date"] for r in results), default="n/a")
     with open(os.path.join(HERE, "scan_results.json"), "w", encoding="utf-8") as f:
-        json.dump({"source": "TradingView chart feed (data.tradingview.com)",
-                   "asof": asof, "results": results, "errors": errors},
+        json.dump({"source": "TradingView (screener + chart feed)",
+                   "asof": asof, "universe_size": len(tickers),
+                   "results": results, "errors": errors},
                   f, ensure_ascii=False, indent=1)
-    if not json_only:
-        with open(os.path.join(HERE, "scan_report.md"), "w", encoding="utf-8") as f:
-            f.write(build_report(results, errors, asof))
+    with open(os.path.join(HERE, "scan_report.md"), "w", encoding="utf-8") as f:
+        f.write(build_report_md(results, errors, asof, len(tickers)))
+    if "--no-excel" not in flags:
+        try:
+            build_excel(results, errors, asof, len(tickers),
+                        os.path.join(HERE, "scan_report.xlsx"))
+        except ImportError:
+            print("WARN: openpyxl not installed — Excel skipped "
+                  "(pip install openpyxl)")
 
-    print(f"scanned ok: {len(results)}  errors: {len(errors)}  asof: {asof}")
+    print(f"universe: {len(tickers)}  scanned ok: {len(results)}  "
+          f"errors: {len(errors)}  asof: {asof}")
     for e in errors:
         print("ERR", e)
     for r in results:
